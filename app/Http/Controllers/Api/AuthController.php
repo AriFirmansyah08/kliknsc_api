@@ -2,16 +2,19 @@
 
 namespace App\Http\Controllers\Api;
 use Illuminate\Http\Exceptions\HttpResponseException;
-
+use App\Repositories\Contracts\KsAgentRepositoryInterface;
 use App\Http\Controllers\Controller;
 use App\Models\OtpCode;
 use App\Models\PasswordResetLog;
 use App\Models\User;
+use RuntimeException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Validation\Rule;
 
 class AuthController extends Controller
@@ -22,12 +25,14 @@ class AuthController extends Controller
     private const TOKEN_TTL_MINUTES = 720;
     private const PHONE_RULE = 'regex:/^08\d{8,11}$/';
     private const PASSWORD_RULE = 'regex:/^(?=.*[A-Za-z])(?=.*\d).{8,}$/';
+    public const KUNCI_AGEN = 'agen-verif:';
+    public const SESI_AGEN_MENIT = 10;
 
     public function otpRequest(Request $request): JsonResponse
     {
         $data = $request->validate([
             'phone' => ['required', self::PHONE_RULE],
-            'mode' => ['required', Rule::in(['register', 'reset'])],
+            'mode' => ['required', Rule::in(['register', 'reset', 'agen'])],
             'channel' => ['nullable', Rule::in(['whatsapp', 'sms'])],
         ]);
 
@@ -49,6 +54,13 @@ class AuthController extends Controller
             ]);
             return response()->json(['message' => 'Jika nomor terdaftar, kode OTP dikirim']);
         }
+
+        if ($data['mode'] === 'agen') {
+    $sesi = Cache::get(self::KUNCI_AGEN . $data['phone']);
+    if (!$sesi || User::where('phone', $data['phone'])->exists()) {
+        return response()->json(['message' => 'Verifikasi NIK belum berhasil atau sesi sudah habis'], 422);
+    }
+}
 
         $code = (string) random_int(100000, 999999);
         OtpCode::where('phone', $data['phone'])
@@ -78,7 +90,6 @@ class AuthController extends Controller
         return response()->json(['message' => 'Kode OTP dikirim']);
     }
 
-    // POST /api/otp/verify
     public function otpVerify(Request $request): JsonResponse
     {
         $data = $request->validate([
@@ -94,7 +105,6 @@ class AuthController extends Controller
         return response()->json(['message' => 'OTP valid']);
     }
 
-        // POST /api/login
     public function login(Request $request): JsonResponse
     {
         $data = $request->validate([
@@ -127,47 +137,56 @@ class AuthController extends Controller
         ]);
     }
     
-    // POST /api/register
-    public function register(Request $request): JsonResponse
-    {
-        $data = $request->validate([
-            'phone' => ['required', self::PHONE_RULE, 'unique:users,phone'],
-            'password' => ['required', self::PASSWORD_RULE],
-            'otp' => ['required', 'digits:6'],
-        ]);
+public function register(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
+{
+    $data = $request->validate([
+        'phone' => ['required', self::PHONE_RULE],
+        'password' => ['required', self::PASSWORD_RULE],
+        'otp' => ['required', 'digits:6'],
+    ]);
 
-        $otp = $this->findValidOtp($data['phone'], $data['otp'], 'register');
-        if (!$otp) {
-            return response()->json(['message' => 'Kode OTP salah atau sudah kedaluwarsa'], 422);
-        }
-
-        $user = DB::transaction(function () use ($data, $otp) {
-            $otp->update(['used_at' => now()]);
-
-            return User::create([
-                'name' => $data['phone'],
-                'status' => 'none',
-                'phone' => $data['phone'],
-                'akses' => 'dtagen',
-                'password' => $data['password'],
-            ]);
-        });
-
-        Log::info('AUTH register berhasil', [
-            'user_id' => $user->id,
-            'phone' => $this->maskPhone($data['phone']),
-            'ip' => $request->ip(),
-        ]);
-
-        return response()->json([
-            'message' => 'Akun berhasil dibuat',
-            'token' => $this->issueToken($user),
-            'expires_in' => self::TOKEN_TTL_MINUTES * 60,
-            'user' => $user->only('id', 'phone'),
-        ], 201);
+    if (User::where('phone', $data['phone'])->exists()) {
+        return response()->json(['message' => 'Nomor HP sudah terdaftar, silakan login'], 422);
     }
 
-    // POST /api/password/reset
+    try {
+        $agenLama = $ksAgent->adaNoTelp($data['phone']);
+    } catch (RuntimeException $e) {
+        return response()->json(['message' => 'Layanan sedang tidak tersedia, coba lagi nanti'], 503);
+    }
+
+    if ($agenLama) {
+        return response()->json([
+            'message' => 'Nomor ini terdaftar sebagai agen, silakan verifikasi akun agen',
+        ], 422);
+    }
+    $otp = $this->findValidOtp($data['phone'], $data['otp'], 'register');
+    $user = DB::transaction(function () use ($data, $otp) {
+        $otp->update(['used_at' => now()]);
+
+        return User::create([
+            'name' => $data['phone'],
+            'status' => 'none',
+            'phone' => $data['phone'],
+            'akses' => null,
+            'password' => $data['password'],
+        ]);
+    });
+
+    Log::info('AUTH register berhasil', [
+        'user_id' => $user->id,
+        'phone' => $this->maskPhone($data['phone']),
+        'ip' => $request->ip(),
+    ]);
+
+    return response()->json([
+        'message' => 'Akun berhasil dibuat',
+        'token' => $this->issueToken($user),
+        'expires_in' => self::TOKEN_TTL_MINUTES * 60,
+        'user' => $user->only('id', 'phone'),
+    ], 201);
+}
+
 public function passwordReset(Request $request): JsonResponse
 {
     $data = $request->validate([
@@ -220,7 +239,25 @@ public function passwordReset(Request $request): JsonResponse
     ]);
 }
 
-    // POST /api/logout (butuh token)
+public function passwordChange(Request $request): JsonResponse
+{
+    $data = $request->validate([
+        'current_password' => ['required', 'string'],
+        'password' => ['required', self::PASSWORD_RULE, 'different:current_password'],
+    ]);
+
+    $user = $request->user();
+    if (!Hash::check($data['current_password'], $user->password)) {
+        return response()->json(['message' => 'Password lama salah'], 422);
+    }
+
+    $user->forceFill(['password' => Hash::make($data['password'])])->save();
+    // Cabut token di perangkat lain, token yang dipakai sekarang tetap hidup
+    $current = $user->currentAccessToken();
+    $user->tokens()->where('id', '!=', $current->id)->delete();
+    return response()->json(['message' => 'Password berhasil diganti']);
+}
+
     public function logout(Request $request): JsonResponse
     {
         $user = $request->user();
@@ -280,22 +317,49 @@ private function gagalOtp(string $pesan): never
         $len = strlen($phone);
         return substr($phone, 0, 4) . str_repeat('*', max($len - 7, 0)) . substr($phone, -3);
     }
-public function passwordChange(Request $request): JsonResponse
+
+// POST agent/verifikasi/otp
+public function agenVerifikasiOtp(Request $request): JsonResponse
 {
     $data = $request->validate([
-        'current_password' => ['required', 'string'],
-        'password' => ['required', self::PASSWORD_RULE, 'different:current_password'],
+        'no_telp' => ['required', self::PHONE_RULE],
+        'otp' => ['required', 'digits:6'],
     ]);
 
-    $user = $request->user();
-    if (!Hash::check($data['current_password'], $user->password)) {
-        return response()->json(['message' => 'Password lama salah'], 422);
+    $kunci = self::KUNCI_AGEN . $data['no_telp'];
+    $sesi = Cache::get($kunci);
+
+    if (!$sesi || User::where('phone', $data['no_telp'])->exists()) {
+        return response()->json(['message' => 'Sesi verifikasi sudah habis, ulangi dari awal'], 422);
     }
 
-    $user->forceFill(['password' => Hash::make($data['password'])])->save();
-    // Cabut token di perangkat lain, token yang dipakai sekarang tetap hidup
-    $current = $user->currentAccessToken();
-    $user->tokens()->where('id', '!=', $current->id)->delete();
-    return response()->json(['message' => 'Password berhasil diganti']);
+    // Melempar 422 kalau OTP salah, kedaluwarsa, atau percobaan habis
+    $otp = $this->findValidOtp($data['no_telp'], $data['otp'], 'agen');
+
+    $user = DB::transaction(function () use ($data, $otp, $sesi) {
+        $otp->update(['used_at' => now()]);
+
+        return User::create([
+            'phone' => $data['no_telp'],
+            'password' => Crypt::decryptString($sesi['password']),
+            'name' => $sesi['nama'] ?? null,
+            'status' => 'active',
+            'akses' => 'dtagen',
+        ]);
+    });
+
+    Cache::forget($kunci);
+
+    Log::info('AUTH agen verifikasi berhasil', [
+        'user_id' => $user->id,
+        'phone' => $this->maskPhone($data['no_telp']),
+        'ip' => $request->ip(),
+    ]);
+
+    return response()->json([
+        'message' => 'Verifikasi berhasil',
+        'token' => $this->issueToken($user),
+        'expires_in' => self::TOKEN_TTL_MINUTES * 60,
+    ]);
 }
 }

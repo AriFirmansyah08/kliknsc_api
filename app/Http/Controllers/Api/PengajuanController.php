@@ -271,7 +271,7 @@ class PengajuanController extends Controller
     {
         $nipCari = strtoupper(trim($nip));
 
-        foreach ($ksAgent->semuaNipReferensi() as $item) {
+        foreach ($ksAgent->cariNip($nip) as $item) {
             if (strtoupper(trim((string) ($item['Nip'] ?? ''))) === $nipCari) {
                 $cabang = trim((string) ($item['Cabang'] ?? ''));
 

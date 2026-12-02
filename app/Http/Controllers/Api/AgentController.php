@@ -13,14 +13,31 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
+use Illuminate\Support\Facades\Validator;
 use RuntimeException;
 
 class AgentController extends Controller
 {
     private const MAX_NIK_SALAH = 3;
     private const TOKEN_TTL_MINUTES = 720;
+    private const MAX_KTP_DAFTAR = 2;
+
+    public const SESI_AGEN_MENIT = 10;
+
+    // Field per tahap, urutannya sama dengan langkah di aplikasi
+    private const TAHAP_FIELD = [
+        0 => ['jenisAgen', 'nip', 'nik'],
+        1 => ['namaLengkap', 'kotaLahir', 'tanggalLahir', 'jenisKelamin', 'golDarah', 'kewarganegaraan', 'agama', 'statusKawin', 'email'],
+        2 => ['alamat', 'rt', 'rw', 'provinsi', 'kota', 'kecamatan', 'kelurahan', 'kodePos'],
+        3 => ['punyaNpwp', 'nomorNpwp', 'bank', 'nomorRekening', 'namaRekening'],
+        4 => ['pekerjaan', 'subPekerjaan', 'pernahOtomotif', 'unitPerBulan', 'tahuDari'],
+        5 => ['consent'],
+    ];
+
+
 
     // GET /api/agent/status
     public function status(Request $request): JsonResponse
@@ -42,48 +59,67 @@ class AgentController extends Controller
         ]);
     }
 
-    // POST /api/agent/submit_app
-    public function submitApp(Request $request): JsonResponse
-    {
-        $request->merge($this->kapital($request->all()));
+public function submitApp(Request $request): JsonResponse
+{
+    $user = $request->user();
 
-        $data = $request->validate(
-            $this->aturanDaftar($request),
-            $this->aturan()
-        );
+    if (in_array($user->status, ['pending', 'active'], true)) {
+        return response()->json([
+            'message' => 'Pendaftaran kamu sudah diajukan dan sedang diproses.',
+            'status' => $user->status,
+        ], 422);
+    }
 
-        $user = $request->user();
+    $request->merge($this->kapital($request->all()));
 
-        try {
-            DB::transaction(function () use ($user, $data) {
-                $this->simpanPendaftaran($user->phone, $data);
-                $user->update(['status' => 'pending']);
+    $data = $request->validate(
+        $this->aturanDaftar($request, $user->phone),
+        $this->aturan()
+    );
 
-                $this->kirimKeKsapi($user->phone, $data);
-            });
-        } catch (RuntimeException $e) {
-            Log::error('AGENT submit_app gagal kirim ke KSAPI', [
-                'user_id' => $user->id,
-                'error' => $e->getMessage(),
-            ]);
+    try {
+        DB::transaction(function () use ($user, $data) {
+            $this->simpanPendaftaran($user->phone, $data);
+            $user->update(['status' => 'pending']);
 
-            return response()->json([
-                'message' => 'Layanan pusat sedang tidak tersedia, silakan coba lagi',
-                'status' => 'error',
-            ], 502);
-        }
+            $this->kirimKeKsapi($user->phone, $data);
+        });
+        
+    }
+    catch (\DomainException $e) {
+    Log::warning('AGENT submit_app ditolak KSAPI', [
+        'user_id' => $user->id,
+        'error' => $e->getMessage(),
+    ]);
 
-        Cache::forget('ksapi:agen');
-
-        Log::info('AGENT submit_app berhasil', [
+    return response()->json([
+        'message' => $e->getMessage(),
+        'status' => 'ditolak',
+    ], 422);
+} 
+    catch (RuntimeException $e) {
+        Log::error('AGENT submit_app gagal kirim ke KSAPI', [
             'user_id' => $user->id,
-            'jenis_agen' => $data['jenisAgen'],
-            'status' => 'pending',
-            'ip' => $request->ip(),
+            'error' => $e->getMessage(),
         ]);
 
-        return response()->json(['message' => 'Data pendaftaran tersimpan', 'status' => 'pending']);
+        return response()->json([
+            'message' => 'Layanan pusat sedang tidak tersedia, silakan coba lagi',
+            'status' => 'error',
+        ], 502);
     }
+
+    Cache::forget('ksapi:agen');
+
+    Log::info('AGENT submit_app berhasil', [
+        'user_id' => $user->id,
+        'jenis_agen' => $data['jenisAgen'],
+        'status' => 'pending',
+        'ip' => $request->ip(),
+    ]);
+
+    return response()->json(['message' => 'Data pendaftaran tersimpan', 'status' => 'pending']);
+}
 
     public function addAgent(Request $request): JsonResponse
     {
@@ -100,7 +136,7 @@ class AgentController extends Controller
         $data = $request->validate(
             array_merge(
                 ['NoHp' => ['required', 'string', 'regex:/^08\d{8,11}$/']],
-                $this->aturanDaftar($request)
+                $this->aturanDaftar($request, $request->input('NoHp'))
             ),
             $this->aturan()
         );
@@ -117,60 +153,72 @@ class AgentController extends Controller
         return response()->json(['Status' => 'Ok']);
     }
 
-    private function aturanDaftar(Request $request): array
-    {
-        return [
-            'jenisAgen' => ['required', 'in:PERORANGAN,CORPORATE'],
-            'nip' => ['required', 'string', 'max:20'],
-            'nik' => ['required', 'regex:/^\d+$/', function ($attribute, $value, $fail) use ($request) {
-                if ($request->input('jenisAgen') === 'CORPORATE') {
-                    if (!preg_match('/^\d{15}$/', $value)) {
-                        $fail('NIK corporate harus 15 digit.');
-                    }
-                } elseif (!preg_match('/^\d{16}$/', $value)) {
-                    $fail('NIK harus 16 digit.');
+private function aturanDaftar(Request $request, ?string $phone = null): array
+{
+    return [
+        'jenisAgen' => ['required', 'in:PERORANGAN,CORPORATE'],
+        'nip' => ['required', 'string', 'max:20'],
+        'nik' => ['required', 'regex:/^\d+$/', function ($attribute, $value, $fail) use ($request) {
+            if ($request->input('jenisAgen') === 'CORPORATE') {
+                if (!preg_match('/^\d{15}$/', $value)) {
+                    $fail('NIK corporate harus 15 digit.');
                 }
-            }],
+            } elseif (!preg_match('/^\d{16}$/', $value)) {
+                $fail('NIK harus 16 digit.');
+            }
+        }, function ($attribute, $value, $fail) use ($phone) {
+            if (!preg_match('/^\d{15,16}$/', $value)) {
+                return;
+            }
 
-            'namaLengkap' => ['required', 'string', 'max:60'],
-            'kotaLahir' => ['required', 'string', 'max:50'],
-            'tanggalLahir' => ['required', 'date', 'before:today'],
-            'jenisKelamin' => ['required', 'in:LAKI-LAKI,PEREMPUAN'],
-            'golDarah' => ['required', 'in:O,A,B,AB'],
-            'kewarganegaraan' => ['required', 'in:WNI,WNA'],
-            'agama' => ['required', 'string', 'max:20'],
-            'statusKawin' => ['required', 'string', 'max:20'],
-            'email' => ['nullable', 'email:rfc', 'max:60'],
+            $jumlah = AgentPendaftaran::where('psmktp', $value)
+                ->when($phone, fn ($q) => $q->where('psmkode', '!=', $phone))
+                ->count();
 
-            'alamat' => ['required', 'string', 'max:100', function ($attribute, $value, $fail) {
-                if (count(preg_split('/\s+/', trim($value))) < 5) {
-                    $fail('Alamat minimal 5 kata.');
-                }
-            }],
-            'rt' => ['required', 'digits:3'],
-            'rw' => ['required', 'digits:3'],
-            'provinsi' => ['required', 'string', 'max:50'],
-            'kota' => ['required', 'string', 'max:50'],
-            'kecamatan' => ['required', 'string', 'max:50'],
-            'kelurahan' => ['required', 'string', 'max:50'],
-            'kodePos' => ['required', 'digits:5'],
+            if ($jumlah > self::MAX_KTP_DAFTAR) {
+                $fail('NIK ini sudah didaftarkan lebih dari ' . self::MAX_KTP_DAFTAR . ' kali.');
+            }
+        }],
 
-            'punyaNpwp' => ['required', 'in:YA,TIDAK'],
-            'nomorNpwp' => ['required_if:punyaNpwp,YA', 'nullable', 'digits:15'],
-            'bank' => ['required', 'string', Rule::exists('bank', 'tbdkode'), Rule::notIn(['BANK_SEABANK', 'BANK_JAGO'])],
+        'namaLengkap' => ['required', 'string', 'max:60'],
+        'kotaLahir' => ['required', 'string', 'max:50'],
+        'tanggalLahir' => ['required', 'date', 'before_or_equal:' . now()->subYears(17)->toDateString()],
+        'jenisKelamin' => ['required', 'in:LAKI-LAKI,PEREMPUAN'],
+        'golDarah' => ['required', 'in:O,A,B,AB'],
+        'kewarganegaraan' => ['required', 'in:WNI,WNA'],
+        'agama' => ['required', 'string', 'max:20'],
+        'statusKawin' => ['required', 'string', 'max:20'],
+        'email' => ['nullable', 'email:rfc', 'max:60'],
 
-            'nomorRekening' => ['required', 'string', 'max:20'],
-            'namaRekening' => ['required', 'string', 'max:30'],
+        'alamat' => ['required', 'string', 'max:100', function ($attribute, $value, $fail) {
+            if (count(preg_split('/\s+/', trim($value))) < 3) {
+                $fail('Alamat minimal 3 kata.');
+            }
+        }],
+        'rt' => ['required', 'digits:3'],
+        'rw' => ['required', 'digits:3'],
+        'provinsi' => ['required', 'string', 'max:50'],
+        'kota' => ['required', 'string', 'max:50'],
+        'kecamatan' => ['required', 'string', 'max:50'],
+        'kelurahan' => ['required', 'string', 'max:50'],
+        'kodePos' => ['required', 'digits:5'],
 
-            'pekerjaan' => ['required', 'string', 'max:50'],
-            'subPekerjaan' => ['required', 'string', 'max:50'],
-            'pernahOtomotif' => ['required', 'in:YA,TIDAK'],
-            'unitPerBulan' => ['required_if:pernahOtomotif,YA', 'nullable', 'integer', 'min:0', 'max:32767'],
-            'tahuDari' => ['required', 'string', 'max:30'],
+        'punyaNpwp' => ['required', 'in:YA,TIDAK'],
+        'nomorNpwp' => ['required_if:punyaNpwp,YA', 'nullable', 'digits:15'],
+        'bank' => ['required', 'string', Rule::exists('bank', 'tbdkode'), Rule::notIn(['BANK_SEABANK', 'BANK_JAGO'])],
 
-            'consent' => ['required', 'accepted'],
-        ];
-    }
+        'nomorRekening' => ['required', 'string', 'max:20'],
+        'namaRekening' => ['required', 'string', 'max:30'],
+
+        'pekerjaan' => ['required', 'string', 'max:50'],
+        'subPekerjaan' => ['required', 'string', 'max:50'],
+        'pernahOtomotif' => ['required', 'in:YA,TIDAK'],
+        'unitPerBulan' => ['required_if:pernahOtomotif,YA', 'nullable', 'integer', 'min:0', 'max:32767'],
+        'tahuDari' => ['required', 'string', 'max:30'],
+
+        'consent' => ['required', 'accepted'],
+    ];
+}
 
     private function aturan(): array
     {
@@ -181,10 +229,10 @@ class AgentController extends Controller
             'email' => 'Format email tidak valid.',
             'accepted' => 'Persetujuan wajib dicentang.',
             'bank.not_in' => 'Bank ini tidak bisa dipilih.',
+            'tanggalLahir.before_or_equal' => 'Belum 17 tahun.',
         ];
     }
 
-        // Semua teks jadi kapital, kecuali email dan consent
     private function kapital(array $input): array
     {
         foreach ($input as $key => $value) {
@@ -196,82 +244,86 @@ class AgentController extends Controller
         return $input;
     }
 
-    public function cekNomor(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
-    {
-        $data = $request->validate([
-            'no_telp' => ['required', 'string', 'regex:/^08\d{8,11}$/'],
-        ]);
+public function cekNomor(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
+{
+    $data = $request->validate([
+        'no_telp' => ['required', 'string', 'regex:/^08\d{8,11}$/'],
+    ]);
 
-        try {
-            $ada = $ksAgent->adaNoTelp($data['no_telp']);
-        } catch (RuntimeException $e) {
-            return response()->json(['message' => 'Layanan sedang tidak tersedia'], 503);
-        }
-
-        return response()->json(['ada' => $ada]);
+    try {
+        $ada = $ksAgent->adaNoTelp($data['no_telp']);
+    } catch (RuntimeException $e) {
+        return response()->json(['message' => 'Layanan sedang tidak tersedia'], 503);
     }
 
-    public function verifikasi(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
-    {
-        $data = $request->validate([
-            'no_telp' => ['required', 'regex:/^08\d{8,11}$/'],
-            'nik' => ['required', 'digits:16'],
-            'password' => ['required', 'string', 'min:8', 'regex:/[A-Za-z]/', 'regex:/\d/'],
-        ]);
+    $punyaAkun = User::where('phone', $data['no_telp'])->exists();
 
-        if (User::where('phone', $data['no_telp'])->exists()) {
-            return response()->json(['message' => 'Akun sudah terdaftar, silakan login'], 422);
-        }
+    return response()->json([
+        'ada' => $ada,
+        'punya_akun' => $punyaAkun,
+    ]);
+}
 
-        $kunciGagal = 'verif-gagal:' . $data['no_telp'];
-        $gagal = (int) Cache::get($kunciGagal, 0);
+public function verifikasi(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
+{
+    $data = $request->validate([
+        'no_telp' => ['required', 'regex:/^08\d{8,11}$/'],
+        'nik' => ['required', 'digits:16'],
+        'password' => ['required', 'string', 'min:8', 'regex:/[A-Za-z]/', 'regex:/\d/'],
+    ]);
+
+    if (User::where('phone', $data['no_telp'])->exists()) {
+        return response()->json(['message' => 'Akun sudah terdaftar, silakan login'], 422);
+    }
+
+    $kunciGagal = 'verif-gagal:' . $data['no_telp'];
+    $gagal = (int) Cache::get($kunciGagal, 0);
+
+    if ($gagal >= self::MAX_NIK_SALAH) {
+        return $this->habisNik();
+    }
+
+    try {
+        $agen = $ksAgent->cari($data['no_telp']);
+    } catch (RuntimeException $e) {
+        return response()->json(['message' => 'Layanan sedang tidak tersedia, coba lagi nanti'], 503);
+    }
+
+    if (!$agen) {
+        return response()->json(['message' => 'Nomor tidak ditemukan sebagai agen'], 404);
+    }
+
+    if ((string) $agen['NoKtp'] !== $data['nik']) {
+        $gagal++;
+        Cache::put($kunciGagal, $gagal, now()->addDay());
 
         if ($gagal >= self::MAX_NIK_SALAH) {
             return $this->habisNik();
         }
 
-        try {
-            $agen = $ksAgent->cari($data['no_telp']);
-        } catch (RuntimeException $e) {
-            return response()->json(['message' => 'Layanan sedang tidak tersedia, coba lagi nanti'], 503);
-        }
-
-        if (!$agen) {
-            return response()->json(['message' => 'Nomor tidak ditemukan sebagai agen'], 404);
-        }
-
-        if ((string) $agen['NoKtp'] !== $data['nik']) {
-            $gagal++;
-            Cache::put($kunciGagal, $gagal, now()->addDay());
-
-            if ($gagal >= self::MAX_NIK_SALAH) {
-                return $this->habisNik();
-            }
-
-            return response()->json([
-                'message' => 'NIK tidak cocok. Sisa ' . (self::MAX_NIK_SALAH - $gagal) . ' percobaan',
-            ], 422);
-        }
-
-        Cache::forget($kunciGagal);
-        $token = DB::transaction(function () use ($data, $agen) {
-            $user = User::create([
-                'phone' => $data['no_telp'],
-                'password' => $data['password'],
-                'name' => $agen['NamaAgen'] ?? null,
-                'status' => 'active',
-            ]);
-
-            return $user->createToken('mobile', ['*'], now()->addMinutes(self::TOKEN_TTL_MINUTES))
-                ->plainTextToken;
-        });
-
         return response()->json([
-            'message' => 'Verifikasi berhasil',
-            'token' => $token,
-            'expires_in' => self::TOKEN_TTL_MINUTES * 60,
-        ]);
+            'message' => 'NIK tidak cocok. Sisa ' . (self::MAX_NIK_SALAH - $gagal) . ' percobaan',
+        ], 422);
     }
+
+    Cache::forget($kunciGagal);
+
+    // NIK cocok. Akun BELUM dibuat, hanya simpan sesi sementara
+    // Password disimpan terenkripsi, bukan plaintext
+    Cache::put(
+        AuthController::KUNCI_AGEN . $data['no_telp'],
+        [
+            'nama' => $agen['NamaAgen'] ?? null,
+            'password' => Crypt::encryptString($data['password']),
+        ],
+        now()->addMinutes(AuthController::SESI_AGEN_MENIT)
+    );
+
+    return response()->json([
+        'message' => 'NIK cocok. Kode OTP akan dikirim ke nomor kamu',
+        'butuh_otp' => true,
+    ]);
+}
 
     private function habisNik(): JsonResponse
     {
@@ -281,7 +333,6 @@ class AgentController extends Controller
         ], 429);
     }
 
-    // ===== helper foto =====
     public function uploadDocuments(Request $request): JsonResponse
     {
         $request->validate([
@@ -423,24 +474,113 @@ class AgentController extends Controller
         if ($res->failed()) {
             throw new RuntimeException('ksapisvr menolak atau tidak merespons: HTTP ' . $res->status());
         }
+
+        $body = $res->json();
+        if (!is_array($body) || !filter_var($body['Status'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            // Pesan dari ksapisvr dipakai kalau ada; ganti nama key-nya sesuai respons aslinya
+            $pesan = $body['message'] ?? $body['Keterangan'] ?? 'Pendaftaran ditolak pusat';
+            throw new \DomainException((string) $pesan);
+        }
     }
 
-public function nipReferensi(KsAgentRepositoryInterface $ksAgent): JsonResponse
+public function nipReferensi(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
 {
+    $data = $request->validate([
+        'nip' => ['required', 'string', 'max:20'],
+    ]);
+
     try {
-        $list = $ksAgent->semuaNipReferensi();
+        $ref = $ksAgent->cariNip($data['nip']);
     } catch (RuntimeException $e) {
         return response()->json(['message' => 'Layanan sedang tidak tersedia'], 503);
     }
 
-    return response()->json([
-        'data' => array_map(fn ($item) => [
-            'nip'     => $item['Nip'],
-            'nama'    => $item['Nama'],
-            'cabang'  => $item['Cabang'],
-            'jabatan' => $item['Jabatan'],
-        ], $list),
+    if (!$ref) {
+        return response()->json(['message' => 'NIP tidak ditemukan'], 404);
+    }
+
+    return response()->json(['data' => $ref]);
+}
+
+public function validasiTahap(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
+{
+    $request->validate([
+        'tahap' => ['required', 'integer', 'between:0,5'],
+        'data' => ['required', 'array'],
     ]);
+
+    $tahap = (int) $request->input('tahap');
+    $data = $this->kapital($request->input('data'));
+    $request->merge($data);
+
+    $rules = array_intersect_key(
+        $this->aturanDaftar($request, $request->user()->phone),
+        array_flip(self::TAHAP_FIELD[$tahap])
+    );
+
+    $validator = Validator::make($data, $rules, $this->aturan());
+    if ($validator->fails()) {
+        return response()->json([
+            'Status' => false,
+            'tahap' => $tahap,
+            'message' => $validator->errors()->first(),
+            'errors' => $validator->errors(),
+        ], 422);
+    }
+
+    $extra = [];
+
+    // Tahap 0: NIP harus ada di referensi, NIK harus belum terdaftar sebagai agen
+    if ($tahap === 0) {
+        try {
+            $nipRef = $ksAgent->cariNip($data['nip']);
+            if (!$nipRef) {
+                return response()->json([
+                    'Status' => false,
+                    'tahap' => 0,
+                    'message' => 'NIP tidak ditemukan',
+                ], 422);
+            }
+
+            if ($ksAgent->adaNik($data['nik'])) {
+                return response()->json([
+                    'Status' => false,
+                    'tahap' => 0,
+                    'message' => 'NIK ini sudah terdaftar sebagai agen',
+                ], 422);
+            }
+        } catch (RuntimeException $e) {
+            return response()->json([
+                'Status' => false,
+                'message' => 'Layanan pusat sedang tidak tersedia, coba lagi nanti',
+            ], 503);
+        }
+
+        $extra['nama_kba'] = $nipRef['nama'];
+    }
+
+    return response()->json(['Status' => true, 'tahap' => $tahap] + $extra);
+}
+
+public function cekSpk(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
+{
+    try {
+        $boleh = $ksAgent->cekSpk($request->user()->phone);
+    } catch (RuntimeException $e) {
+        return response()->json([
+            'Status' => false,
+            'message' => 'Layanan pusat sedang tidak tersedia, coba lagi nanti',
+        ], 503);
+    }
+
+    if (!$boleh) {
+        return response()->json([
+            'Status' => false,
+            'message' => 'Nomor ini belum memiliki SPK agen. Silakan hubungi admin.',
+        ], 403);
+    }
+
+    return response()->json(['Status' => true]);
 }
 
 }

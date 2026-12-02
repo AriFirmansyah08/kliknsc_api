@@ -8,6 +8,9 @@ interface KsAgentRepositoryInterface
 
     public function cari(string $noTelp): ?array;
 
-    // KsAgentRepositoryInterface.php
-    public function semuaNipReferensi(): array;
+    public function cariNip(string $nip): ?array;
+
+    public function adaNik(string $nik): bool;
+
+    public function cekSpk(string $noHp): bool;
 }

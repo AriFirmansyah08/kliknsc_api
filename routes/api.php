@@ -21,9 +21,8 @@ Route::post('password/reset', [AuthController::class, 'passwordReset'])->middlew
 Route::post('agent/cek-nomor', [AgentController::class, 'cekNomor'])->middleware('throttle:30,1');
 Route::post('agent/verifikasi', [AgentController::class, 'verifikasi'])->middleware('throttle:10,1');
 Route::get('agent/nip-referensi', [AgentController::class, 'nipReferensi'])->middleware('throttle:30,1');
-
-// Callback hasil verifikasi agen dari KSystem SCT3203 (token di body, bukan sanctum)
 Route::post('ksapi/agent-verifikasi', [KsCallbackController::class, 'agentVerifikasi'])->middleware('throttle:60,1');
+Route::post('agent/verifikasi/otp', [AuthController::class, 'agenVerifikasiOtp'])->middleware('throttle:10,1');
 
 
 Route::middleware(['auth:sanctum', SlidingSessionToken::class])->group(function () {
@@ -32,7 +31,9 @@ Route::middleware(['auth:sanctum', SlidingSessionToken::class])->group(function 
     Route::get('agent/status', [AgentController::class, 'status']);
     Route::post('agent/dokumen', [AgentController::class, 'uploadDocuments']);
     Route::post('agent/submit_app', [AgentController::class, 'submitApp'])->middleware(LogPayload::class);
+    Route::post('agent/validasi-tahap', [AgentController::class, 'validasiTahap']);
     Route::post('password/change', [AuthController::class, 'passwordChange']);
+    Route::post('agent/cek-spk', [AgentController::class, 'cekSpk']);
     Route::post('/ksapisvr', [AgentController::class, 'addAgent']);
     Route::post('pengajuan/m2w', [PengajuanController::class, 'm2w']);
     Route::post('pengajuan/hmc', [PengajuanController::class, 'hmc']);
@@ -44,7 +45,6 @@ Route::prefix('wilayah')->middleware('throttle:60,1')->group(function () {
     Route::get('kecamatan', [LocalController::class, 'kecamatan']);
     Route::get('kelurahan', [LocalController::class, 'kelurahan']);
 });
-
 Route::prefix('dtdiri')->middleware('throttle:60,1')->group(function () {
     Route::get('pekerjaan', [LocalController::class, 'pekerjaan']);
     Route::get('subpekerjaan', [LocalController::class, 'subpekerjaan']);

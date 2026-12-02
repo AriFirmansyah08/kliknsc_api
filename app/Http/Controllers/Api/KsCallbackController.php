@@ -11,9 +11,8 @@ use Illuminate\Support\Facades\Log;
 
 class KsCallbackController extends Controller
 {
-    private const STATUS_BISA_DIUBAH = ['pending', 'active', 'rejected'];
+    private const STATUS_AGEN = ['pending', 'active', 'rejected'];
 
-    // POST /api/ksapi/agent-verifikasi, dipanggil SCT3203 saat hasil verifikasi terbentuk
     public function agentVerifikasi(Request $request): JsonResponse
     {
         $tokenServer = (string) config('services.ksapi.callback_token');
@@ -37,7 +36,7 @@ class KsCallbackController extends Controller
             return response()->json(['Status' => 'Error', 'Pesan' => 'Agen tidak ditemukan'], 404);
         }
 
-        if (!in_array($user->status, self::STATUS_BISA_DIUBAH, true)) {
+        if (!in_array($user->status, self::STATUS_AGEN, true)) {
             return response()->json(['Status' => 'Error', 'Pesan' => 'Status agen tidak bisa diubah'], 409);
         }
 
