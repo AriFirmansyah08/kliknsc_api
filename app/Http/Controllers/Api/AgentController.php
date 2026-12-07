@@ -78,26 +78,18 @@ public function submitApp(Request $request): JsonResponse
     );
 
     try {
-        DB::transaction(function () use ($user, $data) {
-            $this->simpanPendaftaran($user->phone, $data);
-            $user->update(['status' => 'pending']);
+        $this->kirimKeKsapi($user->phone, $data);
+    } catch (\DomainException $e) {
+        Log::warning('AGENT submit_app ditolak KSAPI', [
+            'user_id' => $user->id,
+            'error' => $e->getMessage(),
+        ]);
 
-            $this->kirimKeKsapi($user->phone, $data);
-        });
-        
-    }
-    catch (\DomainException $e) {
-    Log::warning('AGENT submit_app ditolak KSAPI', [
-        'user_id' => $user->id,
-        'error' => $e->getMessage(),
-    ]);
-
-    return response()->json([
-        'message' => $e->getMessage(),
-        'status' => 'ditolak',
-    ], 422);
-} 
-    catch (RuntimeException $e) {
+        return response()->json([
+            'message' => $e->getMessage(),
+            'status' => 'ditolak',
+        ], 422);
+    } catch (RuntimeException $e) {
         Log::error('AGENT submit_app gagal kirim ke KSAPI', [
             'user_id' => $user->id,
             'error' => $e->getMessage(),
@@ -108,6 +100,11 @@ public function submitApp(Request $request): JsonResponse
             'status' => 'error',
         ], 502);
     }
+
+    DB::transaction(function () use ($user, $data) {
+        $this->simpanPendaftaran($user->phone, $data);
+        $user->update(['status' => 'pending']);
+    });
 
     Cache::forget('ksapi:agen');
 
@@ -157,7 +154,7 @@ private function aturanDaftar(Request $request, ?string $phone = null): array
 {
     return [
         'jenisAgen' => ['required', 'in:PERORANGAN,CORPORATE'],
-        'nip' => ['required', 'string', 'max:20'],
+        'nip' => ['nullable', 'string', 'max:20'],
         'nik' => ['required', 'regex:/^\d+$/', function ($attribute, $value, $fail) use ($request) {
             if ($request->input('jenisAgen') === 'CORPORATE') {
                 if (!preg_match('/^\d{15}$/', $value)) {
@@ -202,20 +199,16 @@ private function aturanDaftar(Request $request, ?string $phone = null): array
         'kecamatan' => ['required', 'string', 'max:50'],
         'kelurahan' => ['required', 'string', 'max:50'],
         'kodePos' => ['required', 'digits:5'],
-
         'punyaNpwp' => ['required', 'in:YA,TIDAK'],
         'nomorNpwp' => ['required_if:punyaNpwp,YA', 'nullable', 'digits:15'],
         'bank' => ['required', 'string', Rule::exists('bank', 'tbdkode'), Rule::notIn(['BANK_SEABANK', 'BANK_JAGO'])],
-
         'nomorRekening' => ['required', 'string', 'max:20'],
         'namaRekening' => ['required', 'string', 'max:30'],
-
         'pekerjaan' => ['required', 'string', 'max:50'],
         'subPekerjaan' => ['required', 'string', 'max:50'],
         'pernahOtomotif' => ['required', 'in:YA,TIDAK'],
         'unitPerBulan' => ['required_if:pernahOtomotif,YA', 'nullable', 'integer', 'min:0', 'max:32767'],
         'tahuDari' => ['required', 'string', 'max:30'],
-
         'consent' => ['required', 'accepted'],
     ];
 }
@@ -232,7 +225,6 @@ private function aturanDaftar(Request $request, ?string $phone = null): array
             'tanggalLahir.before_or_equal' => 'Belum 17 tahun.',
         ];
     }
-
     private function kapital(array $input): array
     {
         foreach ($input as $key => $value) {
@@ -307,9 +299,6 @@ public function verifikasi(Request $request, KsAgentRepositoryInterface $ksAgent
     }
 
     Cache::forget($kunciGagal);
-
-    // NIK cocok. Akun BELUM dibuat, hanya simpan sesi sementara
-    // Password disimpan terenkripsi, bukan plaintext
     Cache::put(
         AuthController::KUNCI_AGEN . $data['no_telp'],
         [
@@ -333,103 +322,12 @@ public function verifikasi(Request $request, KsAgentRepositoryInterface $ksAgent
         ], 429);
     }
 
-    public function uploadDocuments(Request $request): JsonResponse
-    {
-        $request->validate([
-            'ktp' => 'required|string',
-            'selfie' => 'required|string',
-        ]);
-
-        $pendaftaran = AgentPendaftaran::where('psmkode', $request->user()->phone)->firstOrFail();
-
-        $pendaftaran->psmnokk = $this->simpanFoto($pendaftaran, 'ktp', $request->input('ktp'));
-        $pendaftaran->psmins = $this->simpanFoto($pendaftaran, 'selfie', $request->input('selfie'));
-        $pendaftaran->save();
-
-        return response()->json([
-            'message' => 'Dokumen tersimpan',
-            'ktp_path' => 'agent/' . $pendaftaran->psmnokk,
-            'selfie_path' => 'agent/' . $pendaftaran->psmins,
-        ]);
-    }
-
-    private function simpanFoto(AgentPendaftaran $pendaftaran, string $jenis, string $base64): string
-    {
-        $base64 = preg_replace('/^data:image\/\w+;base64,/', '', $base64);
-
-        $biner = base64_decode($base64, true);
-        if ($biner === false) {
-            throw ValidationException::withMessages([$jenis => "Foto {$jenis} tidak valid"]);
-        }
-
-        $mime = (new \finfo(FILEINFO_MIME_TYPE))->buffer($biner);
-        $ext = match ($mime) {
-            'image/jpeg' => 'jpg',
-            'image/png' => 'png',
-            default => null,
-        };
-        if ($ext === null) {
-            throw ValidationException::withMessages([$jenis => "Foto {$jenis} harus JPG atau PNG"]);
-        }
-
-        // 8 digit terakhir nomor HP + _1 (ktp) atau _2 (selfie)
-        $digitAkhir = substr(preg_replace('/\D/', '', $pendaftaran->psmkode), -8);
-        $nama = $digitAkhir . '_' . ($jenis === 'ktp' ? '1' : '2');
-
-        // hapus versi lama (jpg atau png) supaya tidak dobel
-        foreach (['jpg', 'png'] as $e) {
-            Storage::disk('local')->delete("agent/{$nama}.{$e}");
-        }
-
-        $file = "{$nama}.{$ext}";
-        Storage::disk('local')->put("agent/{$file}", $biner);
-
-        return $file;
-    }
-
-    private function simpanPendaftaran(string $phone, array $data): void
-    {
-        AgentPendaftaran::updateOrCreate(
-            ['psmkode' => $phone],
-            [
-                'psmtype' => strtolower($data['jenisAgen']),
-                'psmsts' => 'INPG',
-                'psmhp' => null,
-                'psmnama' => $data['namaLengkap'],
-                'psmtmplahir' => $data['kotaLahir'],
-                'psmtgllahir' => $data['tanggalLahir'],
-                'psmgender' => $data['jenisKelamin'] === 'LAKI-LAKI' ? 'L' : 'P',
-                'psmktp' => $data['nik'],
-                'psmwn' => $data['kewarganegaraan'],
-                'psmagama' => $data['agama'],
-                'psmstsnikah' => $data['statusKawin'],
-                'psmgoldrh' => $data['golDarah'],
-                'psmemail' => $data['email'] ?? null,
-                'psmalamat' => $data['alamat'],
-                'psmrt' => $data['rt'],
-                'psmrw' => $data['rw'],
-                'psmprop' => $data['provinsi'],
-                'psmkota' => $data['kota'],
-                'psmkec' => $data['kecamatan'],
-                'psmkel' => $data['kelurahan'],
-                'psmkdpos' => $data['kodePos'],
-                'psmnpwp' => $data['punyaNpwp'] === 'YA' ? $data['nomorNpwp'] : null,
-                'psmbank' => $data['bank'],
-                'psmrekbank' => $data['nomorRekening'],
-                'psmiddeb' => $data['namaRekening'],
-                'psmkdtmp2' => $data['nip'],
-                'psmoto' => $data['pernahOtomotif'],
-                'psmjmltlk' => $data['pernahOtomotif'] === 'YA' ? $data['unitPerBulan'] : null,
-                'psmtgl' => now()->toDateString(),
-            ]
-        );
-    }
     private function kirimKeKsapi(string $noHp, array $data): void
     {
         $payload = [
             'NoHp' => $noHp,
             'jenisAgen' => $data['jenisAgen'],
-            'nip' => $data['nip'],
+            'nip' => $data['nip'] ?? '',
             'nik' => $data['nik'],
             'namaLengkap' => $data['namaLengkap'],
             'kotaLahir' => $data['kotaLahir'],
@@ -477,7 +375,6 @@ public function verifikasi(Request $request, KsAgentRepositoryInterface $ksAgent
 
         $body = $res->json();
         if (!is_array($body) || !filter_var($body['Status'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
-            // Pesan dari ksapisvr dipakai kalau ada; ganti nama key-nya sesuai respons aslinya
             $pesan = $body['message'] ?? $body['Keterangan'] ?? 'Pendaftaran ditolak pusat';
             throw new \DomainException((string) $pesan);
         }
@@ -530,57 +427,131 @@ public function validasiTahap(Request $request, KsAgentRepositoryInterface $ksAg
 
     $extra = [];
 
-    // Tahap 0: NIP harus ada di referensi, NIK harus belum terdaftar sebagai agen
     if ($tahap === 0) {
         try {
-            $nipRef = $ksAgent->cariNip($data['nip']);
-            if (!$nipRef) {
-                return response()->json([
-                    'Status' => false,
-                    'tahap' => 0,
-                    'message' => 'NIP tidak ditemukan',
-                ], 422);
+            $nip = trim((string) ($data['nip'] ?? ''));
+            if ($nip !== '') {
+                $nipRef = $ksAgent->cariNip($nip);
+                if (!$nipRef) {
+                    return response()->json([
+                        'Status' => false,
+                        'tahap' => 0,
+                        'message' => 'NIP tidak ditemukan',
+                    ], 422);
+                }
+                $extra['nama_kba'] = $nipRef['nama'];
             }
 
-            if ($ksAgent->adaNik($data['nik'])) {
-                return response()->json([
-                    'Status' => false,
-                    'tahap' => 0,
-                    'message' => 'NIK ini sudah terdaftar sebagai agen',
-                ], 422);
+            $nik = (string) ($data['nik'] ?? '');
+            if ($nik !== '') {
+                if ($ksAgent->adaNik($nik)) {
+                    return response()->json([
+                        'Status' => false,
+                        'tahap' => 0,
+                        'message' => 'NIK ini sudah terdaftar sebagai agen',
+                    ], 422);
+                }
             }
+
         } catch (RuntimeException $e) {
             return response()->json([
                 'Status' => false,
+                'tahap' => 0,
                 'message' => 'Layanan pusat sedang tidak tersedia, coba lagi nanti',
             ], 503);
         }
-
-        $extra['nama_kba'] = $nipRef['nama'];
     }
 
     return response()->json(['Status' => true, 'tahap' => $tahap] + $extra);
 }
 
-public function cekSpk(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
-{
-    try {
-        $boleh = $ksAgent->cekSpk($request->user()->phone);
-    } catch (RuntimeException $e) {
+    public function uploadDocuments(Request $request): JsonResponse
+    {
+        $request->validate([
+            'ktp' => 'required|string',
+            'selfie' => 'required|string',
+        ]);
+
+        $pendaftaran = AgentPendaftaran::where('psmkode', $request->user()->phone)->firstOrFail();
+
+        $pendaftaran->psmnokk = $this->simpanFoto($pendaftaran, 'ktp', $request->input('ktp'));
+        $pendaftaran->psmins = $this->simpanFoto($pendaftaran, 'selfie', $request->input('selfie'));
+        $pendaftaran->save();
+
         return response()->json([
-            'Status' => false,
-            'message' => 'Layanan pusat sedang tidak tersedia, coba lagi nanti',
-        ], 503);
+            'message' => 'Dokumen tersimpan',
+            'ktp_path' => 'agent/' . $pendaftaran->psmnokk,
+            'selfie_path' => 'agent/' . $pendaftaran->psmins,
+        ]);
     }
 
-    if (!$boleh) {
-        return response()->json([
-            'Status' => false,
-            'message' => 'Nomor ini belum memiliki SPK agen. Silakan hubungi admin.',
-        ], 403);
+    private function simpanFoto(AgentPendaftaran $pendaftaran, string $jenis, string $base64): string
+    {
+        $base64 = preg_replace('/^data:image\/\w+;base64,/', '', $base64);
+
+        $biner = base64_decode($base64, true);
+        if ($biner === false) {
+            throw ValidationException::withMessages([$jenis => "Foto {$jenis} tidak valid"]);
+        }
+
+        $mime = (new \finfo(FILEINFO_MIME_TYPE))->buffer($biner);
+        $ext = match ($mime) {
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            default => null,
+        };
+        if ($ext === null) {
+            throw ValidationException::withMessages([$jenis => "Foto {$jenis} harus JPG atau PNG"]);
+        }
+
+        $digitAkhir = substr(preg_replace('/\D/', '', $pendaftaran->psmkode), -8);
+        $nama = $digitAkhir . '_' . ($jenis === 'ktp' ? '1' : '2');
+        foreach (['jpg', 'png'] as $e) {
+            Storage::disk('local')->delete("agent/{$nama}.{$e}");
+        }
+
+        $file = "{$nama}.{$ext}";
+        Storage::disk('local')->put("agent/{$file}", $biner);
+
+        return $file;
     }
 
-    return response()->json(['Status' => true]);
-}
+    private function simpanPendaftaran(string $phone, array $data): void
+    {
+        AgentPendaftaran::updateOrCreate(
+            ['psmkode' => $phone],
+            [
+                'psmtype' => strtolower($data['jenisAgen']),
+                'psmsts' => 'INPG',
+                'psmhp' => null,
+                'psmnama' => $data['namaLengkap'],
+                'psmtmplahir' => $data['kotaLahir'],
+                'psmtgllahir' => $data['tanggalLahir'],
+                'psmgender' => $data['jenisKelamin'] === 'LAKI-LAKI' ? 'L' : 'P',
+                'psmktp' => $data['nik'],
+                'psmwn' => $data['kewarganegaraan'],
+                'psmagama' => $data['agama'],
+                'psmstsnikah' => $data['statusKawin'],
+                'psmgoldrh' => $data['golDarah'],
+                'psmemail' => $data['email'] ?? null,
+                'psmalamat' => $data['alamat'],
+                'psmrt' => $data['rt'],
+                'psmrw' => $data['rw'],
+                'psmprop' => $data['provinsi'],
+                'psmkota' => $data['kota'],
+                'psmkec' => $data['kecamatan'],
+                'psmkel' => $data['kelurahan'],
+                'psmkdpos' => $data['kodePos'],
+                'psmnpwp' => $data['punyaNpwp'] === 'YA' ? $data['nomorNpwp'] : null,
+                'psmbank' => $data['bank'],
+                'psmrekbank' => $data['nomorRekening'],
+                'psmiddeb' => $data['namaRekening'],
+                'psmkdtmp2' => $data['nip'] ?? '',
+                'psmoto' => $data['pernahOtomotif'],
+                'psmjmltlk' => $data['pernahOtomotif'] === 'YA' ? $data['unitPerBulan'] : null,
+                'psmtgl' => now()->toDateString(),
+            ]
+        );
+    }
 
 }

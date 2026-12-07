@@ -32,9 +32,9 @@ Route::middleware(['auth:sanctum', SlidingSessionToken::class])->group(function 
     Route::post('agent/dokumen', [AgentController::class, 'uploadDocuments']);
     Route::post('agent/submit_app', [AgentController::class, 'submitApp'])->middleware(LogPayload::class);
     Route::post('agent/validasi-tahap', [AgentController::class, 'validasiTahap']);
-    Route::post('password/change', [AuthController::class, 'passwordChange']);
-    Route::post('agent/cek-spk', [AgentController::class, 'cekSpk']);
+    Route::post('password/change', [AuthController::class, 'passwordChange']);;
     Route::post('/ksapisvr', [AgentController::class, 'addAgent']);
+    //pengajuan
     Route::post('pengajuan/m2w', [PengajuanController::class, 'm2w']);
     Route::post('pengajuan/hmc', [PengajuanController::class, 'hmc']);
 });
@@ -45,6 +45,7 @@ Route::prefix('wilayah')->middleware('throttle:60,1')->group(function () {
     Route::get('kecamatan', [LocalController::class, 'kecamatan']);
     Route::get('kelurahan', [LocalController::class, 'kelurahan']);
 });
+
 Route::prefix('dtdiri')->middleware('throttle:60,1')->group(function () {
     Route::get('pekerjaan', [LocalController::class, 'pekerjaan']);
     Route::get('subpekerjaan', [LocalController::class, 'subpekerjaan']);

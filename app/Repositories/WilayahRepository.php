@@ -42,41 +42,46 @@ class WilayahRepository
         );
     }
 
-    /**
-     * @param string $level nama field di respons API: Provinsi|Kota|Kecamatan|Kelurahan
-     */
     private function daftar(string $cacheKey, array $terisi, string $level): array
     {
-        return Cache::remember($cacheKey, now()->addDay(), function () use ($terisi, $level) {
-            $filter = array_merge(array_fill_keys(self::FIELDS, ''), $terisi);
+        $cached = Cache::get($cacheKey);
+        if (!empty($cached)) {
+            return $cached;
+        }
 
-            $res = Http::timeout(15)->acceptJson()->post(config('services.ksapi.url'), [
-                'api_appklikwilayah' => [$filter],
-            ]);
+        $filter = array_merge(array_fill_keys(self::FIELDS, ''), $terisi);
 
-            if ($res->failed()) {
-                throw new RuntimeException('Layanan ksapisvr tidak merespons');
-            }
+        $res = Http::timeout(15)->acceptJson()->post(config('services.ksapi.url'), [
+            'api_appklikwilayah' => [$filter],
+        ]);
 
-            $list = [];
-preg_match_all('/\{[^{}]*\}/', $res->body(), $m);
-foreach ($m[0] as $objek) {
-    $data = json_decode($objek, true);
-    if (!is_array($data) || empty($data[$level])) {
-        continue;
-    }
+        if ($res->failed()) {
+            throw new RuntimeException('Layanan ksapisvr tidak merespons');
+        }
 
-    $nama = trim($data[$level]);
+        $body = $res->json();
+        $items = is_array($body) ? ($body[$level] ?? []) : [];
 
-    // Hanya level Provinsi yang bisa berisi kode angka
-    if ($level === 'Provinsi' && !preg_match('/[A-Za-z]/', $nama)) {
-        continue;
-    }
+        $hasil = collect($items)
+            ->filter(fn ($i) => is_array($i)
+                && trim((string) ($i['Kode'] ?? '')) !== ''
+                && trim((string) ($i['Keterangan'] ?? '')) !== '')
+            ->map(fn ($i) => [
+                'value' => trim($i['Kode']),
+                'label' => trim($i['Keterangan']),
+                'angka' => ctype_digit(trim($i['Kode'])),
+            ])
+            ->sortBy('angka')
+            ->unique('label')
+            ->sortBy('label')
+            ->map(fn ($i) => ['value' => $i['value'], 'label' => $i['label']])
+            ->values()
+            ->all();
 
-    $list[] = ['value' => $nama, 'label' => $nama];
-}
+        if (!empty($hasil)) {
+            Cache::put($cacheKey, $hasil, now()->addDay());
+        }
 
-return collect($list)->unique('value')->sortBy('label')->values()->all();
-        });
+        return $hasil;
     }
 }

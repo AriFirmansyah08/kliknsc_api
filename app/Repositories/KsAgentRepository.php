@@ -35,7 +35,7 @@ class KsAgentRepository implements KsAgentRepositoryInterface
     public function cariNip(string $nip): ?array
     {
         $body = $this->kirim([
-            'api_appkliknipref' => [['Request' => $nip]],
+            'api_appkliknipref' => [['NipUpline' => $nip]],
         ]);
 
         if (!$this->sukses($body)) {
@@ -83,21 +83,27 @@ class KsAgentRepository implements KsAgentRepositoryInterface
         return null;
     }
 
-    private function kirim(array $payload): array
-    {
+private function kirim(array $payload): array
+{
+    try {
         $res = Http::timeout(15)
             ->acceptJson()
             ->post(config('services.ksapi.url'), $payload);
-
-        if ($res->failed()) {
-            throw new RuntimeException('ksapisvr HTTP ' . $res->status());
-        }
-        $body = $res->json();
-        if (!is_array($body) || !array_key_exists('Status', $body)) {
-            throw new RuntimeException('Respons ksapisvr tidak valid');
-        }
-        return $body;
+    } catch (\Illuminate\Http\Client\ConnectionException $e) {
+        throw new RuntimeException('ksapisvr tidak bisa dihubungi: ' . $e->getMessage(), 0, $e);
     }
+
+    if ($res->failed()) {
+        throw new RuntimeException('ksapisvr HTTP ' . $res->status());
+    }
+
+    $body = $res->json();
+    if (!is_array($body) || !array_key_exists('Status', $body)) {
+        throw new RuntimeException('Respons ksapisvr tidak valid');
+    }
+
+    return $body;
+}
 
     // Status dari ksapisvr berupa string "true"/"false"
     private function sukses(array $body): bool
@@ -105,36 +111,18 @@ class KsAgentRepository implements KsAgentRepositoryInterface
         return filter_var($body['Status'], FILTER_VALIDATE_BOOLEAN);
     }
 
-    public function adaNik(string $nik): bool
-{
-    $body = $this->kirim([
-        'api_kliknscdtagent' => [['Request' => '', 'NoKtp' => $nik]],
-    ]);
+ public function adaNik(string $nik): bool
+    {
+        $body = $this->kirim([
+            'api_kliknscdtagent' => [['NoHP' => '', 'NoKtp' => $nik]],
+        ]);
 
-    if (!$this->sukses($body)) {
-        return false;
+        return $this->sukses($body);
     }
-
-    foreach ($body['DetailDataAgent'] ?? [] as $agen) {
-        if (is_array($agen) && (string) ($agen['NoKtp'] ?? '') === $nik) {
-            return true;
-        }
-    }
-    return false;
-}
 
     private function normalize(string $v): string
-    {
-        return preg_replace('/\D/', '', $v);
-    }
-
-    public function cekSpk(string $noHp): bool
 {
-    $body = $this->kirim([
-        'api_appkliknsc' => [['Request' => 'KLIKNSC']],
-        'Data' => [['NoHp' => $noHp]],
-    ]);
-
-    return $this->sukses($body);
+    return preg_replace('/\D/', '', $v) ?? '';
 }
+    
 }

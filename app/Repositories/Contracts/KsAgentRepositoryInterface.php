@@ -11,6 +11,4 @@ interface KsAgentRepositoryInterface
     public function cariNip(string $nip): ?array;
 
     public function adaNik(string $nik): bool;
-
-    public function cekSpk(string $noHp): bool;
 }
