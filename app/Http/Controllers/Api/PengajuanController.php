@@ -14,7 +14,6 @@ use RuntimeException;
 
 class PengajuanController extends Controller
 {
-    // POST /api/pengajuan/m2w
     public function m2w(Request $request, KsAgentRepositoryInterface $ksAgent): JsonResponse
     {
         $data = $request->validate([
@@ -37,10 +36,7 @@ class PengajuanController extends Controller
         ], $this->aturan());
 
         $akun = $request->user();
-
-        // data agen yang login, diambil dari server
         $agen = AgentPendaftaran::where('psmkode', $akun->phone)->first();
-
         if (!$agen) {
             return response()->json([
                 'message' => 'Data agen tidak ditemukan',
@@ -48,7 +44,6 @@ class PengajuanController extends Controller
             ], 422);
         }
 
-        // cabang diambil dari data referensi NIP, sama seperti saat agen didaftarkan
         try {
             $cabang = $this->cariCabangNip($ksAgent, (string) $agen->psmkdtmp2);
         } catch (RuntimeException $e) {
@@ -61,13 +56,6 @@ class PengajuanController extends Controller
                 'message' => 'Layanan sedang tidak tersedia, coba lagi nanti',
                 'status' => 'error',
             ], 503);
-        }
-
-        if ($cabang === null) {
-            return response()->json([
-                'message' => 'Cabang agen tidak ditemukan di data referensi NIP',
-                'status' => 'error',
-            ], 422);
         }
 
         $payload = [
@@ -88,10 +76,8 @@ class PengajuanController extends Controller
                 'kelurahan' => $data['kelurahan'],
                 'sumberPk' => $data['sumberPk'],
                 'pilSumber' => $data['pilSumber'],
-
-                // identitas penginput (agen), dari server
                 'nikAgent' => $agen->psmktp,
-                'lokasiJual' => $cabang,
+                'lokasiJual' => $cabang ?? '',
                 'nipAgen' => $agen->psmkdtmp2,
                 'namaAgen' => $agen->psmnama,
                 'noHpAgen' => $akun->phone,
@@ -189,13 +175,6 @@ class PengajuanController extends Controller
             ], 503);
         }
 
-        if ($cabang === null) {
-            return response()->json([
-                'message' => 'Cabang agen tidak ditemukan di data referensi NIP',
-                'status' => 'error',
-            ], 422);
-        }
-
         $payload = [
             'api_appklikspkhmc' => [[
                 'Request' => 'BUKUTAMU',
@@ -217,7 +196,7 @@ class PengajuanController extends Controller
 
                 // identitas penginput (agen), dari server
                 'nikAgent' => $agen->psmktp,
-                'lokasiJual' => $cabang,
+                'lokasiJual' => $cabang ?? '',
                 'nipAgen' => $agen->psmkdtmp2,
                 'namaAgen' => $agen->psmnama,
                 'noHpAgen' => $akun->phone,
@@ -269,17 +248,20 @@ class PengajuanController extends Controller
 
     private function cariCabangNip(KsAgentRepositoryInterface $ksAgent, string $nip): ?string
     {
-        $nipCari = strtoupper(trim($nip));
-
-        foreach ($ksAgent->cariNip($nip) as $item) {
-            if (strtoupper(trim((string) ($item['Nip'] ?? ''))) === $nipCari) {
-                $cabang = trim((string) ($item['Cabang'] ?? ''));
-
-                return $cabang !== '' ? $cabang : null;
-            }
+        $nip = trim($nip);
+        if ($nip === '') {
+            return null;
         }
 
-        return null;
+        try {
+            $ref = $ksAgent->cariNip($nip);
+        } catch (RuntimeException $e) {
+            return null;
+        }
+
+        $cabang = trim((string) ($ref['cabang'] ?? ''));
+
+        return $cabang !== '' ? $cabang : null;
     }
 
     private function gagalKirim(): JsonResponse
